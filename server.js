@@ -724,7 +724,7 @@ app.post('/vizi-test', (req, res) => {
   const referenceContextApplied = systemText.includes('QUESTION-SPECIFIC VERIFIED GUITAR FACTS');
   const claudeBody = JSON.stringify({
     model: CLAUDE_MODEL,
-    max_tokens: 1000,
+    max_tokens: 4000,
     system: cachedSystem(systemText),
     messages
   });
@@ -1168,7 +1168,7 @@ app.post('/claude-tts', (req, res) => {
 
   const claudeBody = JSON.stringify({
     model: CLAUDE_MODEL,
-    max_tokens: 1000,
+    max_tokens: 4000,
     system: cachedSystem(systemText),
     messages
   });
@@ -1213,6 +1213,8 @@ app.post('/claude-tts', (req, res) => {
             'claude-tts',
             parsed.usage
           );
+
+          console.log('stop_reason:', parsed.stop_reason, 'blocks:', (parsed.content || []).map(b => b.type).join(','));
 
           const rawFullText =
             extractClaudeText(parsed);
@@ -1499,7 +1501,7 @@ app.post('/stt-claude-tts', async (req, res) => {
 
     const claudeBody = JSON.stringify({
       model: CLAUDE_MODEL,
-      max_tokens: 1000,
+      max_tokens: 4000,
       system: cachedSystem(systemText),
       messages
     });
@@ -1563,6 +1565,8 @@ app.post('/stt-claude-tts', async (req, res) => {
                       'stt-claude-tts',
                       parsed.usage
                     );
+
+                    console.log('stop_reason:', parsed.stop_reason, 'blocks:', (parsed.content || []).map(b => b.type).join(','));
 
                     const text =
                       extractClaudeText(parsed);
@@ -2026,7 +2030,7 @@ app.post('/claude', (req, res) => {
   const claudeBody =
     JSON.stringify({
       model: CLAUDE_MODEL,
-      max_tokens: 1000,
+      max_tokens: 4000,
       system:
         cachedSystem(systemText),
       messages
