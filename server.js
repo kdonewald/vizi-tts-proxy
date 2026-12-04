@@ -1084,6 +1084,61 @@ function synthesizeToBuffer(text) {
   });
 }
 
+// ─── Split TTS (latency) ─────────────────────────────────────────────────────
+// Set Railway variable TTS_SPLIT=1 to turn on. Anything else = old behavior.
+// Splits a long spoken reply at a sentence boundary near the middle, synthesizes
+// both halves IN PARALLEL, and joins the MP3s into one response (no client change).
+// Any problem falls back to the original single-call path.
+const TTS_SPLIT_MIN_TOTAL = 150; // shorter replies are not split
+const TTS_SPLIT_MIN_PART  = 40;  // each half must be at least this long
+
+function splitSpokenForTts(text) {
+  const s = String(text || '');
+  if (s.length < TTS_SPLIT_MIN_TOTAL) return null;
+
+  // Sentence end (. ! ?) followed by whitespace and a capital letter/quote.
+  const re = /[.!?]["')\]]?\s+(?=["'(\[]?[A-Z])/g;
+  const mid = s.length / 2;
+  let best = null;
+  let m;
+
+  while ((m = re.exec(s)) !== null) {
+    const cut = m.index + m[0].length;
+    const first = s.slice(0, cut).trim();
+    const rest = s.slice(cut).trim();
+    if (first.length < TTS_SPLIT_MIN_PART || rest.length < TTS_SPLIT_MIN_PART) continue;
+    if (!best || Math.abs(cut - mid) < Math.abs(best.cut - mid)) {
+      best = { cut, first, rest };
+    }
+  }
+
+  return best ? [best.first, best.rest] : null;
+}
+
+async function synthesizeSpoken(text) {
+  if (process.env.TTS_SPLIT !== '1') {
+    return synthesizeToBuffer(text);
+  }
+
+  const parts = splitSpokenForTts(text);
+  if (!parts) {
+    return synthesizeToBuffer(text);
+  }
+
+  try {
+    const t0 = Date.now();
+    const buffers = await Promise.all(parts.map(p => synthesizeToBuffer(p)));
+    console.log(
+      '[TTS_SPLIT] parts:', parts.map(p => p.length).join('+'),
+      'ms:', Date.now() - t0
+    );
+    return Buffer.concat(buffers);
+  } catch (err) {
+    console.warn('[TTS_SPLIT] failed, falling back to single call:', err.message);
+    return synthesizeToBuffer(text);
+  }
+}
+
 app.get('/tts', (req, res) => {
   const text = req.query.text;
 
@@ -1258,7 +1313,7 @@ app.post('/claude-tts', (req, res) => {
 
           try {
             const audioBuffer =
-              await synthesizeToBuffer(spoken);
+              await synthesizeSpoken(spoken);
 
             res.set({
               'Content-Type': 'audio/mpeg',
@@ -1649,7 +1704,7 @@ app.post('/stt-claude-tts', async (req, res) => {
 
   try {
     const audioBuffer =
-      await synthesizeToBuffer(spoken);
+      await synthesizeSpoken(spoken);
 
     const tTtsEnd = Date.now();
 
