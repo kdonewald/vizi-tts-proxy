@@ -412,6 +412,8 @@ function recoverMisplacedViziCommand(parsedPipe) {
 // command while preserving Vizi's spoken response.
 function userExplicitlyAskedForDisplay(text) {
   const t = String(text || '').toLowerCase();
+  // A short "yes/sure/okay" accepts Vizi's immediately preceding offer to show something.
+  if (isShortContinuationCue(t)) return true;
   // Includes -ing/-s forms: speech-to-text often hears "showing me" for "show me".
   return /\b(show(?:s|ing)?|display(?:s|ing)?|light(?:s|ing)?|led|l\.e\.d|fretboard|put .* on)\b/.test(t);
 }
