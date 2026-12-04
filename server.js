@@ -1084,6 +1084,82 @@ function synthesizeToBuffer(text) {
   });
 }
 
+// ─── STT silence trim (latency) ──────────────────────────────────────────────
+// Set Railway variable STT_TRIM=1 to turn on. Anything else = old behavior.
+// Google STT time grows with clip length, and the app records a lot of silence
+// around the speech. This trims LEADING/TRAILING silence only (never the middle)
+// from raw 16-bit PCM before it goes to Google, keeping generous padding.
+// Anything unexpected returns the original audio untouched.
+const STT_TRIM_FRAME_MS = 20;
+const STT_TRIM_LEAD_PAD_MS = 300;   // kept before the first speech
+const STT_TRIM_TAIL_PAD_MS = 600;   // kept after the last speech (soft word endings)
+const STT_TRIM_MIN_SAVE_MS = 500;   // not worth touching if we save less than this
+
+function trimSilencePcm(base64Audio, sampleRate) {
+  const original = { content: base64Audio, info: null };
+
+  try {
+    const rate = Number(sampleRate) || 16000;
+    const buf = Buffer.from(base64Audio, 'base64');
+    const frameSamples = Math.max(1, Math.round(rate * STT_TRIM_FRAME_MS / 1000));
+    const totalSamples = Math.floor(buf.length / 2);
+    const frames = Math.floor(totalSamples / frameSamples);
+    if (frames < 40) return original; // under ~0.8s: leave alone
+
+    const rms = new Array(frames);
+    for (let f = 0; f < frames; f++) {
+      let sum = 0;
+      const base = f * frameSamples;
+      for (let i = 0; i < frameSamples; i++) {
+        const s = buf.readInt16LE((base + i) * 2);
+        sum += s * s;
+      }
+      rms[f] = Math.sqrt(sum / frameSamples);
+    }
+
+    // Noise floor = quietest 10% of frames; speech must clearly rise above it.
+    const sorted = rms.slice().sort((a, b) => a - b);
+    const noiseFloor = sorted[Math.floor(frames * 0.1)];
+    const threshold = Math.max(150, noiseFloor * 3);
+
+    let first = -1;
+    let last = -1;
+    for (let f = 0; f < frames; f++) {
+      if (rms[f] > threshold) {
+        if (first === -1) first = f;
+        last = f;
+      }
+    }
+    if (first === -1) return original; // never heard speech: don't guess
+
+    const leadFrames = Math.ceil(STT_TRIM_LEAD_PAD_MS / STT_TRIM_FRAME_MS);
+    const tailFrames = Math.ceil(STT_TRIM_TAIL_PAD_MS / STT_TRIM_FRAME_MS);
+    const startFrame = Math.max(0, first - leadFrames);
+    const endFrame = Math.min(frames - 1, last + tailFrames);
+
+    const savedMs = (startFrame + (frames - 1 - endFrame)) * STT_TRIM_FRAME_MS;
+    if (savedMs < STT_TRIM_MIN_SAVE_MS) return original;
+
+    const slice = buf.subarray(
+      startFrame * frameSamples * 2,
+      (endFrame + 1) * frameSamples * 2
+    );
+
+    return {
+      content: slice.toString('base64'),
+      info: {
+        beforeMs: Math.round(frames * STT_TRIM_FRAME_MS),
+        afterMs: Math.round((endFrame - startFrame + 1) * STT_TRIM_FRAME_MS),
+        threshold: Math.round(threshold),
+        noiseFloor: Math.round(noiseFloor)
+      }
+    };
+  } catch (err) {
+    console.warn('[STT_TRIM] skipped:', err.message);
+    return original;
+  }
+}
+
 // ─── Split TTS (latency) ─────────────────────────────────────────────────────
 // Set Railway variable TTS_SPLIT=1 to turn on. Anything else = old behavior.
 // Splits a long spoken reply at a sentence boundary near the middle, synthesizes
@@ -1409,6 +1485,21 @@ app.post('/stt-claude-tts', async (req, res) => {
   let tSttEnd = null;
 
   try {
+    let sttAudio = audioContent;
+    if (process.env.STT_TRIM === '1') {
+      const trimmed = trimSilencePcm(audioContent, sampleRate);
+      sttAudio = trimmed.content;
+      if (trimmed.info) {
+        console.log(
+          '[STT_TRIM]',
+          trimmed.info.beforeMs + 'ms →',
+          trimmed.info.afterMs + 'ms',
+          '(threshold ' + trimmed.info.threshold +
+          ', noise ' + trimmed.info.noiseFloor + ')'
+        );
+      }
+    }
+
     const sttBody = JSON.stringify({
       config: {
         encoding: 'LINEAR16',
@@ -1417,7 +1508,7 @@ app.post('/stt-claude-tts', async (req, res) => {
         model: 'default'
       },
       audio: {
-        content: audioContent
+        content: sttAudio
       }
     });
 
