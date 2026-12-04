@@ -412,7 +412,8 @@ function recoverMisplacedViziCommand(parsedPipe) {
 // command while preserving Vizi's spoken response.
 function userExplicitlyAskedForDisplay(text) {
   const t = String(text || '').toLowerCase();
-  return /\b(show|display|light|lights|led|l\.e\.d|fretboard|show me|light up|put .* on)\b/.test(t);
+  // Includes -ing/-s forms: speech-to-text often hears "showing me" for "show me".
+  return /\b(show(?:s|ing)?|display(?:s|ing)?|light(?:s|ing)?|led|l\.e\.d|fretboard|put .* on)\b/.test(t);
 }
 
 function structuredStageFromSteps(steps) {
@@ -1711,10 +1712,17 @@ app.post('/stt-claude-tts', async (req, res) => {
                   return resolve('');
                 }
 
+                // Google splits longer audio at pauses into SEVERAL results.
+                // Join them all so nothing said after a pause is dropped.
                 resolve(
-                  parsed.results[0]
-                    .alternatives[0]
-                    .transcript || ''
+                  parsed.results
+                    .map(r =>
+                      (r && r.alternatives && r.alternatives[0] &&
+                        r.alternatives[0].transcript) || ''
+                    )
+                    .join(' ')
+                    .replace(/\s+/g, ' ')
+                    .trim()
                 );
               } catch (err) {
                 reject(err);
