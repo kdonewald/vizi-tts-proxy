@@ -1343,15 +1343,272 @@ async function synthesizeFirstThenMore(text) {
   return { audio: first, moreId };
 }
 
+// ─── Claude streaming (latency, Stage 2) ─────────────────────────────────────
+// Needs ALL of: Railway CLAUDE_STREAM=1, Railway TTS_SPLIT=1, and the client
+// sending chunked:true AND stream:true. Claude's answer is read as it is
+// written; the moment the FIRST sentence is complete it is sent to TTS and
+// returned, while the rest of the answer keeps arriving. Everything that needs
+// the whole answer (command parsing/validation, history, fretboard queue) runs
+// when the stream ends, and the full text + commands travel with the
+// follow-up /vizi-audio-more response. If no early sentence is found (short
+// answers) the turn behaves exactly like the normal path.
+function findEarlyFirstSentence(text) {
+  const pipe = text.indexOf('|');
+  const scan = pipe >= 0 ? text.slice(0, pipe) : text; // never speak the command side
+  const re = /[.!?]["')\]]?\s+(?=["'(\[]?[A-Z])/g;
+  let m;
+  while ((m = re.exec(scan)) !== null) {
+    const first = scan.slice(0, m.index + m[0].length).trim();
+    if (first.length < TTS_SPLIT_MIN_PART) continue;   // too short: extend to next sentence
+    if (isAllowedViziCommand(first)) return null;      // a command, not speech
+    return first;
+  }
+  return null;
+}
+
+// Returns { early, done }.
+//  early: resolves with the first complete sentence as soon as one is confirmed,
+//         or null if the stream ends without one; rejects on error before either.
+//  done:  resolves with { text, usage, stop_reason, blocks } when the stream ends.
+function startClaudeStream(claudeBody) {
+  let earlySettled = false, resolveEarly, rejectEarly;
+  const early = new Promise((res, rej) => {
+    resolveEarly = v => { if (!earlySettled) { earlySettled = true; res(v); } };
+    rejectEarly  = e => { if (!earlySettled) { earlySettled = true; rej(e); } };
+  });
+
+  const done = new Promise((resolve, reject) => {
+    const fail = err => { rejectEarly(err); reject(err); };
+
+    const apiReq = https.request({
+      hostname: 'api.anthropic.com',
+      path: '/v1/messages',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': ANTHROPIC_API_KEY,
+        'anthropic-version': '2023-06-01',
+        'Content-Length': Buffer.byteLength(claudeBody)
+      }
+    }, apiRes => {
+      if (apiRes.statusCode !== 200) {
+        let d = '';
+        apiRes.on('data', c => { d += c; });
+        apiRes.on('end', () => {
+          console.error('Claude stream HTTP error body:', d.slice(0, 300));
+          fail(new Error('Claude error: ' + apiRes.statusCode));
+        });
+        return;
+      }
+
+      let buf = '', text = '', usage = {}, stopReason = '', finished = false;
+      const blocks = [];
+      apiRes.setEncoding('utf8');
+
+      const handle = j => {
+        switch (j.type) {
+          case 'message_start':
+            usage = Object.assign({}, j.message && j.message.usage);
+            break;
+          case 'content_block_start':
+            blocks.push(j.content_block && j.content_block.type);
+            break;
+          case 'content_block_delta':
+            if (j.delta && j.delta.type === 'text_delta' && typeof j.delta.text === 'string') {
+              text += j.delta.text;
+              if (!earlySettled) {
+                const first = findEarlyFirstSentence(text);
+                if (first) resolveEarly(first);
+              }
+            }
+            break;
+          case 'message_delta':
+            if (j.delta && j.delta.stop_reason) stopReason = j.delta.stop_reason;
+            if (j.usage) usage = Object.assign({}, usage, j.usage);
+            break;
+          case 'message_stop':
+            finished = true;
+            break;
+          case 'error':
+            fail(new Error('Claude stream error: ' + JSON.stringify(j.error || j).slice(0, 200)));
+            break;
+        }
+      };
+
+      apiRes.on('data', chunk => {
+        buf += chunk.replace(/\r\n/g, '\n');
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const ev = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const line = ev.split('\n').find(l => l.startsWith('data:'));
+          if (!line) continue;
+          let j;
+          try { j = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+          handle(j);
+        }
+      });
+
+      apiRes.on('end', () => {
+        if (!finished && !text) return fail(new Error('Claude stream ended with no content'));
+        resolveEarly(null);
+        resolve({ text, usage, stop_reason: stopReason, blocks });
+      });
+      apiRes.on('error', fail);
+    });
+
+    apiReq.on('error', fail);
+    apiReq.write(claudeBody);
+    apiReq.end();
+  });
+
+  done.catch(() => {});   // handled by callers; avoids unhandled-rejection noise
+  early.catch(() => {});
+  return { early, done };
+}
+
+// Streamed turn: first sentence goes out now; the rest follows via /vizi-audio-more.
+async function respondStreamedTurn(req, res, ctx) {
+  const { s, firstText, transcript, mode, tHandlerStart, tSttStart, tSttEnd, tClaudeStart } = ctx;
+  const tFirst = Date.now();
+  const firstClean = cleanSpokenFormatting(firstText);
+
+  const firstAudioP = synthesizeToBuffer(firstClean);
+  firstAudioP.catch(() => {});
+
+  // Finish the turn in the background — same steps as the normal path.
+  const metaP = s.done.then(r => {
+    const tClaudeEnd = Date.now();
+    logClaudeCache('stt-claude-tts', r.usage);
+    console.log('stop_reason:', r.stop_reason, 'blocks:', r.blocks.join(','));
+    console.log('stt-claude-tts Claude:', r.text.slice(0, 80));
+
+    const parsedPipe = parsePipeResponse(r.text);
+    const recoveredPipe = recoverMisplacedViziCommand(parsedPipe);
+    const spoken = cleanSpokenFormatting(recoveredPipe.spoken);
+    const rawCommands = recoveredPipe.commands;
+    const validation = validateViziCommands(rawCommands, {
+      mode,
+      steps: req.body && req.body.steps,
+      userMessage: transcript
+    });
+    const commands = validation.commands;
+    addToHistory('assistant', normalizedPipeResponse(spoken, commands));
+    if (validation.blocked) {
+      console.warn('[VIZI COMMAND BLOCKED]', validation.reason, '| raw:', rawCommands);
+    }
+    enqueueFretboardCommands(commands);
+    console.log('[STREAM] claude: first sentence', (tFirst - tClaudeStart) + 'ms, complete',
+      (tClaudeEnd - tClaudeStart) + 'ms');
+    return { spoken, commands };
+  });
+  metaP.catch(err => {
+    console.error('Claude stream failed after first sentence:', err.message);
+    conversationHistory.pop();
+  });
+
+  const restP = metaP.then(async m => {
+    let rest = '';
+    if (m.spoken.startsWith(firstClean)) {
+      rest = m.spoken.slice(firstClean.length).trim();
+    } else {
+      console.warn('[STREAM] first sentence not a prefix of final text; rest not spoken');
+    }
+    if (!rest) return { audio: Buffer.alloc(0), spoken: m.spoken, commands: m.commands };
+
+    const parts = splitSpokenForTts(rest) || [rest];
+    let bufs;
+    try {
+      bufs = await Promise.all(parts.map(p => synthesizeToBuffer(p)));
+    } catch (err) {
+      console.warn('[STREAM] rest pieces failed, using single call:', err.message);
+      bufs = [await synthesizeToBuffer(rest)];
+    }
+    console.log('[STREAM] first:', firstClean.length, 'chars; rest pieces:',
+      parts.map(p => p.length).join('+'));
+    return { audio: Buffer.concat(bufs), spoken: m.spoken, commands: m.commands };
+  });
+  restP.catch(() => {});
+
+  let firstAudio;
+  try {
+    firstAudio = await firstAudioP;
+  } catch (err) {
+    // First piece failed: wait for the whole turn and answer the normal way.
+    console.warn('[STREAM] first piece TTS failed, falling back:', err.message);
+    try {
+      const m = await metaP;
+      const audio = await synthesizeSpoken(m.spoken);
+      res.set({
+        'Content-Type': 'audio/mpeg',
+        'Content-Length': audio.length,
+        'X-Vizi-Transcript': encodeURIComponent(transcript.substring(0, 200)),
+        'X-Vizi-Text': encodeURIComponent(m.spoken.substring(0, 900)),
+        'X-Vizi-Commands': encodeURIComponent(m.commands.substring(0, 500)),
+        'Cache-Control': 'no-cache'
+      });
+      return res.send(audio);
+    } catch (err2) {
+      return res.status(500).json({ error: 'TTS failed', detail: err2.message });
+    }
+  }
+
+  const moreId = crypto.randomBytes(8).toString('hex');
+  // Derived promises get a no-op catch so a failure can never become an
+  // unhandled rejection (which would crash the server); /vizi-audio-more
+  // still sees the rejection when it awaits them.
+  const audioOut = restP.then(r => r.audio);
+  const metaOut  = restP.then(r => ({ spoken: r.spoken, commands: r.commands }));
+  audioOut.catch(() => {});
+  metaOut.catch(() => {});
+  pendingMoreAudio.set(moreId, {
+    promise: audioOut,
+    meta: metaOut,
+    streamed: true,
+    restText: ''
+  });
+  const timer = setTimeout(() => pendingMoreAudio.delete(moreId), MORE_AUDIO_TTL_MS);
+  if (timer.unref) timer.unref();
+
+  const tEnd = Date.now();
+  const timing = {
+    total: tEnd - tHandlerStart,
+    stt: tSttEnd - tSttStart,
+    claude: tFirst - tClaudeStart,   // time until the FIRST sentence was ready
+    tts: tEnd - tFirst,
+    streamed: true
+  };
+  console.log('stt-claude-tts complete (streamed) — transcript:', transcript, 'first:', firstClean.slice(0, 60));
+  console.log('stt-claude-tts timing:', timing);
+
+  res.set({
+    'Content-Type': 'audio/mpeg',
+    'Content-Length': firstAudio.length,
+    'X-Vizi-Transcript': encodeURIComponent(transcript.substring(0, 200)),
+    'X-Vizi-Text': encodeURIComponent(firstClean.substring(0, 900)),
+    'X-Vizi-Commands': '',
+    'X-Vizi-Timing': encodeURIComponent(JSON.stringify(timing)),
+    'X-Vizi-More': moreId,
+    'Cache-Control': 'no-cache'
+  });
+  return res.send(firstAudio);
+}
+
 app.get('/vizi-audio-more/:id', async (req, res) => {
   const entry = pendingMoreAudio.get(req.params.id);
   if (!entry) return res.status(404).json({ error: 'expired' });
   pendingMoreAudio.delete(req.params.id);
 
   let audio;
+  let meta = null;
   try {
     audio = await entry.promise;
+    if (entry.meta) meta = await entry.meta;
   } catch (err) {
+    if (entry.streamed) {
+      console.warn('[STREAM] follow-up failed:', err.message);
+      return res.status(500).json({ error: 'stream failed' });
+    }
     console.warn('[TTS_CHUNK] rest failed, retrying once:', err.message);
     try {
       audio = await synthesizeToBuffer(entry.restText);
@@ -1360,11 +1617,21 @@ app.get('/vizi-audio-more/:id', async (req, res) => {
     }
   }
 
-  res.set({
-    'Content-Type': 'audio/mpeg',
-    'Content-Length': audio.length,
-    'Cache-Control': 'no-cache'
-  });
+  const headers = { 'Cache-Control': 'no-cache' };
+  if (meta) {
+    headers['X-Vizi-Text'] = encodeURIComponent(meta.spoken.substring(0, 900));
+    headers['X-Vizi-Commands'] = encodeURIComponent(meta.commands.substring(0, 500));
+  }
+
+  // Nothing left to say (the rest of the answer was only a command): headers only.
+  if (!audio.length) {
+    res.set(headers);
+    return res.status(204).end();
+  }
+
+  headers['Content-Type'] = 'audio/mpeg';
+  headers['Content-Length'] = audio.length;
+  res.set(headers);
   res.send(audio);
 });
 
@@ -1779,6 +2046,7 @@ app.post('/stt-claude-tts', async (req, res) => {
 
   let tClaudeEnd = null;
   let fullText = '';
+  let streamState = null;
 
   try {
     const systemText = buildTurnSystemText(
@@ -1805,13 +2073,45 @@ app.post('/stt-claude-tts', async (req, res) => {
       mode
     );
 
-    const claudeBody = JSON.stringify({
+    const claudeBodyObj = {
       model: CLAUDE_MODEL,
       max_tokens: 4000,
       system: cachedSystem(systemText),
       messages
-    });
+    };
+    const claudeBody = JSON.stringify(claudeBodyObj);
 
+    const wantStream =
+      process.env.CLAUDE_STREAM === '1' &&
+      process.env.TTS_SPLIT === '1' &&
+      req.body && req.body.chunked === true && req.body.stream === true;
+
+    if (wantStream) {
+      const s2 = startClaudeStream(JSON.stringify({ ...claudeBodyObj, stream: true }));
+      let firstText;
+      try {
+        firstText = await s2.early;
+      } catch (err) {
+        conversationHistory.pop();
+        throw err;
+      }
+      if (firstText) {
+        streamState = { s: s2, firstText };
+      } else {
+        // No early sentence (short answer): wait for the whole reply, normal path.
+        let r;
+        try {
+          r = await s2.done;
+        } catch (err) {
+          conversationHistory.pop();
+          throw err;
+        }
+        logClaudeCache('stt-claude-tts', r.usage);
+        console.log('stop_reason:', r.stop_reason, 'blocks:', r.blocks.join(','));
+        console.log('stt-claude-tts Claude:', r.text.slice(0, 80));
+        fullText = r.text;
+      }
+    } else
     fullText = await new Promise(
       (resolve, reject) => {
         const options = {
@@ -1920,6 +2220,19 @@ app.post('/stt-claude-tts', async (req, res) => {
   }
 
   tClaudeEnd = Date.now();
+
+  if (streamState) {
+    return respondStreamedTurn(req, res, {
+      s: streamState.s,
+      firstText: streamState.firstText,
+      transcript,
+      mode,
+      tHandlerStart,
+      tSttStart,
+      tSttEnd,
+      tClaudeStart
+    });
+  }
 
   // ── Step 3: TTS ──
   const parsedPipe = parsePipeResponse(fullText);
