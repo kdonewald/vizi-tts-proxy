@@ -243,12 +243,50 @@ function buildTurnSystemText(mode, userMessage, progress) {
   return systemText;
 }
 
+// Per-turn text that buildTurnSystemText() appends AFTER the stable prompt.
+// These start with these exact headings; keep in sync with the functions above.
+const TURN_EXTRA_MARKERS = [
+  'QUESTION-SPECIFIC VERIFIED GUITAR FACTS',
+  'JUST TALK DIRECT-ADDRESS GUARD'
+];
+
+// Cache lifetime: default 5 minutes. Set Railway variable CACHE_TTL=1h for the
+// 1-hour cache (higher write price, survives longer pauses). Anything else = 5 min.
+function cacheControl() {
+  return process.env.CACHE_TTL === '1h'
+    ? { type: 'ephemeral', ttl: '1h' }
+    : { type: 'ephemeral' };
+}
+
+// Splits the system prompt into a STABLE cached block (same text every turn, so
+// every turn and the opener share one cache entry) and a small UNCACHED block
+// holding any per-turn extras. If no extras are present, or anything looks
+// unexpected, it returns the single cached block exactly as before.
 function cachedSystem(systemText) {
+  const text = String(systemText || '');
+
+  let splitAt = -1;
+  for (const marker of TURN_EXTRA_MARKERS) {
+    const i = text.indexOf('\n\n' + marker);
+    if (i !== -1 && (splitAt === -1 || i < splitAt)) splitAt = i;
+  }
+
+  if (splitAt > 0) {
+    const stable = text.slice(0, splitAt);
+    const extra = text.slice(splitAt).replace(/^\n+/, '');
+    if (stable.trim() && extra.trim()) {
+      return [
+        { type: 'text', text: stable, cache_control: cacheControl() },
+        { type: 'text', text: extra }
+      ];
+    }
+  }
+
   return [
     {
       type: 'text',
-      text: systemText,
-      cache_control: { type: 'ephemeral' }
+      text,
+      cache_control: cacheControl()
     }
   ];
 }
@@ -1166,29 +1204,54 @@ function trimSilencePcm(base64Audio, sampleRate) {
 // both halves IN PARALLEL, and joins the MP3s into one response (no client change).
 // Any problem falls back to the original single-call path.
 const TTS_SPLIT_MIN_TOTAL = 150; // shorter replies are not split
-const TTS_SPLIT_MIN_PART  = 40;  // each half must be at least this long
+const TTS_SPLIT_MIN_PART  = 40;  // every piece must be at least this long
+const TTS_SPLIT_TARGET    = 140; // aim for pieces of about this many characters
+const TTS_SPLIT_MAX_PARTS = 3;   // never more than this many parallel TTS calls
 
 function splitSpokenForTts(text) {
   const s = String(text || '');
   if (s.length < TTS_SPLIT_MIN_TOTAL) return null;
 
-  // Sentence end (. ! ?) followed by whitespace and a capital letter/quote.
+  // Every sentence end (. ! ?) followed by whitespace and a capital letter/quote.
   const re = /[.!?]["')\]]?\s+(?=["'(\[]?[A-Z])/g;
-  const mid = s.length / 2;
-  let best = null;
+  const boundaries = [];
   let m;
-
   while ((m = re.exec(s)) !== null) {
-    const cut = m.index + m[0].length;
-    const first = s.slice(0, cut).trim();
-    const rest = s.slice(cut).trim();
-    if (first.length < TTS_SPLIT_MIN_PART || rest.length < TTS_SPLIT_MIN_PART) continue;
-    if (!best || Math.abs(cut - mid) < Math.abs(best.cut - mid)) {
-      best = { cut, first, rest };
-    }
+    boundaries.push(m.index + m[0].length);
   }
+  if (!boundaries.length) return null;
 
-  return best ? [best.first, best.rest] : null;
+  const wanted = Math.min(
+    TTS_SPLIT_MAX_PARTS,
+    Math.max(2, Math.ceil(s.length / TTS_SPLIT_TARGET))
+  );
+
+  // Pick cut points nearest to evenly spaced targets, keeping every piece long enough.
+  const cuts = [];
+  let prev = 0;
+  for (let k = 1; k < wanted; k++) {
+    const ideal = (s.length * k) / wanted;
+    const piecesLeftAfter = wanted - k; // pieces still needed after this cut
+    let best = null;
+    for (const b of boundaries) {
+      if (b - prev < TTS_SPLIT_MIN_PART) continue;
+      if (s.length - b < TTS_SPLIT_MIN_PART * piecesLeftAfter) continue;
+      if (!best || Math.abs(b - ideal) < Math.abs(best - ideal)) best = b;
+    }
+    if (best === null) break; // not enough safe cut points: use fewer pieces
+    cuts.push(best);
+    prev = best;
+  }
+  if (!cuts.length) return null;
+
+  const parts = [];
+  let start = 0;
+  for (const c of cuts) {
+    parts.push(s.slice(start, c).trim());
+    start = c;
+  }
+  parts.push(s.slice(start).trim());
+  return parts.filter(Boolean);
 }
 
 async function synthesizeSpoken(text) {
