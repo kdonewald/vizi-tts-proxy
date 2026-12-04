@@ -457,7 +457,9 @@ function isAllowedViziCommand(command) {
   if (/^STRING\s+(?:LE|A|D|G|B|HE)$/i.test(c)) return true;
   if (/^STRINGS\s+[\[(].+[\])]$/i.test(c)) return true;
   if (/^NOTES\s+[\[(].+[\])]$/i.test(c)) return true;
-  if (/^SCALE\s+[A-G](?:#|b)?\s+(?:major|minor|pent|pentatonic)\s+(?:ALL|SHAPE\s+[1-5])$/i.test(c)) return true;
+  // Firmware (v4.2.12) reads SCALE tokens flexibly: type words (major/minor/pent/pentatonic/blues,
+  // e.g. "major pent", "minor pentatonic"), then optional ALL | SHAPES | SHAPE n [n n ...].
+  if (/^SCALE\s+[A-G](?:#|b)?(?:\s+(?:major|minor|pent|pentatonic|blues)){1,3}(?:\s+(?:ALL|SHAPES|SHAPE\s+[1-5](?:\s+[1-5]){0,4}))?$/i.test(c)) return true;
   if (/^S(?:He|B|G|D|A|Le)(?:[0-9]|1[0-3])$/i.test(c)) return true;
   // V7.8.8: grouped (simultaneous) or sequenced SF tokens, e.g. (SA3,SD2,SG0,SB3,SHe0) or [SG5,SG7,SG9].
   if (/^[\[(]\s*S(?:He|B|G|D|A|Le)(?:[0-9]|1[0-3])(?:\s*,\s*S(?:He|B|G|D|A|Le)(?:[0-9]|1[0-3]))*\s*[\])]$/i.test(c)) return true;
