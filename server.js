@@ -415,7 +415,9 @@ function userExplicitlyAskedForDisplay(text) {
   // A short "yes/sure/okay" accepts Vizi's immediately preceding offer to show something.
   if (isShortContinuationCue(t)) return true;
   // Includes -ing/-s forms: speech-to-text often hears "showing me" for "show me".
-  return /\b(show(?:s|ing)?|display(?:s|ing)?|light(?:s|ing)?|led|l\.e\.d|fretboard|put .* on)\b/.test(t);
+  if (/\b(show(?:s|ing)?|display(?:s|ing)?|light(?:s|ing)?|led|l\.e\.d|fretboard|put .* on)\b/.test(t)) return true;
+  // Re-show / replay requests, and STT mishearing "light them up" as "like them up".
+  return /\b(again|once more|one more time|repeat|replay|play|bring (?:it|them|that|those)? ?up|pull (?:it|them|that|those)? ?up|let me see|like (?:them|it|that|those) up|lite)\b/.test(t);
 }
 
 function structuredStageFromSteps(steps) {
