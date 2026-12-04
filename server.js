@@ -9,7 +9,7 @@ app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  res.setHeader('Access-Control-Expose-Headers', 'X-Vizi-Text, X-Vizi-Commands, X-Vizi-Transcript, X-Vizi-Timing');
+  res.setHeader('Access-Control-Expose-Headers', 'X-Vizi-Text, X-Vizi-Commands, X-Vizi-Transcript, X-Vizi-Timing, X-Vizi-More');
   if (req.method === 'OPTIONS') return res.sendStatus(200);
   next();
 });
@@ -1278,6 +1278,91 @@ async function synthesizeSpoken(text) {
   }
 }
 
+// ─── Chunked playback (latency, Stage 1) ─────────────────────────────────────
+// Needs BOTH: the client sends chunked:true AND Railway has TTS_SPLIT=1.
+// The reply goes back as soon as the FIRST sentence is synthesized. The rest is
+// synthesized in parallel and fetched by the client from /vizi-audio-more/:id
+// while the first sentence plays. Old clients never send chunked, so they get
+// the normal single audio file.
+const pendingMoreAudio = new Map(); // id -> { promise, restText }
+const MORE_AUDIO_TTL_MS = 90 * 1000;
+
+function firstSentenceSplit(text) {
+  const s = String(text || '');
+  if (s.length < TTS_SPLIT_MIN_TOTAL) return null;
+
+  const re = /[.!?]["')\]]?\s+(?=["'(\[]?[A-Z])/g;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    const cut = m.index + m[0].length;
+    const first = s.slice(0, cut).trim();
+    const rest = s.slice(cut).trim();
+    if (first.length < TTS_SPLIT_MIN_PART) continue;    // too short: extend to next sentence
+    if (rest.length < TTS_SPLIT_MIN_PART) return null;  // nothing worth deferring
+    return { first, rest };
+  }
+  return null;
+}
+
+async function synthesizeFirstThenMore(text) {
+  const parts = firstSentenceSplit(text);
+  if (!parts) {
+    return { audio: await synthesizeSpoken(text), moreId: null };
+  }
+
+  const restParts = splitSpokenForTts(parts.rest) || [parts.rest];
+
+  // Start everything at once; only the first piece is awaited here.
+  const firstPromise = synthesizeToBuffer(parts.first);
+  const restPromises = restParts.map(p => synthesizeToBuffer(p));
+  restPromises.forEach(p => p.catch(() => {})); // errors are handled when the client asks
+
+  let first;
+  try {
+    first = await firstPromise;
+  } catch (err) {
+    console.warn('[TTS_CHUNK] first piece failed, using single call:', err.message);
+    return { audio: await synthesizeToBuffer(text), moreId: null };
+  }
+
+  const moreId = crypto.randomBytes(8).toString('hex');
+  pendingMoreAudio.set(moreId, {
+    promise: Promise.all(restPromises).then(bufs => Buffer.concat(bufs)),
+    restText: parts.rest
+  });
+  const timer = setTimeout(() => pendingMoreAudio.delete(moreId), MORE_AUDIO_TTL_MS);
+  if (timer.unref) timer.unref();
+
+  console.log('[TTS_CHUNK] first:', parts.first.length, 'chars; rest pieces:',
+    restParts.map(p => p.length).join('+'));
+  return { audio: first, moreId };
+}
+
+app.get('/vizi-audio-more/:id', async (req, res) => {
+  const entry = pendingMoreAudio.get(req.params.id);
+  if (!entry) return res.status(404).json({ error: 'expired' });
+  pendingMoreAudio.delete(req.params.id);
+
+  let audio;
+  try {
+    audio = await entry.promise;
+  } catch (err) {
+    console.warn('[TTS_CHUNK] rest failed, retrying once:', err.message);
+    try {
+      audio = await synthesizeToBuffer(entry.restText);
+    } catch (err2) {
+      return res.status(500).json({ error: 'TTS failed' });
+    }
+  }
+
+  res.set({
+    'Content-Type': 'audio/mpeg',
+    'Content-Length': audio.length,
+    'Cache-Control': 'no-cache'
+  });
+  res.send(audio);
+});
+
 app.get('/tts', (req, res) => {
   const text = req.query.text;
 
@@ -1857,8 +1942,13 @@ app.post('/stt-claude-tts', async (req, res) => {
   const tTtsStart = Date.now();
 
   try {
-    const audioBuffer =
-      await synthesizeSpoken(spoken);
+    let audioBuffer;
+    let moreId = null;
+    if (req.body && req.body.chunked === true && process.env.TTS_SPLIT === '1') {
+      ({ audio: audioBuffer, moreId } = await synthesizeFirstThenMore(spoken));
+    } else {
+      audioBuffer = await synthesizeSpoken(spoken);
+    }
 
     const tTtsEnd = Date.now();
 
@@ -1907,6 +1997,8 @@ app.post('/stt-claude-tts', async (req, res) => {
         ),
       'Cache-Control': 'no-cache'
     });
+
+    if (moreId) res.set('X-Vizi-More', moreId);
 
     res.send(audioBuffer);
   } catch (err) {
