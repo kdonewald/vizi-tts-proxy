@@ -568,6 +568,23 @@ function injectProgress(messages, progress, steps, mode) {
   return messages;
 }
 
+// The returning-student opener is the one talk-mode turn that carries PROGRESS and
+// CURRENT STEPS. injectProgress only edits a per-request copy, so history kept the raw
+// opener and later turns ("let's keep going from there") saw Vizi's own reply naming
+// specific lessons with no source, and Vizi "corrected" itself. Keep the injected
+// header on that one history entry so the provenance stays visible.
+function persistStructuredStartHeader(messages, progress) {
+  const i = messages.length - 1;
+  const h = conversationHistory.length - 1;
+  if (i < 0 || h < 0) return;
+  const raw = conversationHistory[h];
+  if (!raw || raw.role !== 'user' || typeof raw.content !== 'string') return;
+  if (!isStructuredReturningSessionStart(raw.content, String(progress || ''))) return;
+  if (typeof messages[i].content === 'string' && messages[i].content !== raw.content) {
+    conversationHistory[h] = { ...raw, content: messages[i].content };
+  }
+}
+
 // ─── Fretboard command relay ─────────────────────────────────────────────────
 let fretboardQueue = [];
 const FRETBOARD_QUEUE_MAX = 50;
@@ -1718,6 +1735,7 @@ app.post('/claude-tts', (req, res) => {
     req.body && req.body.steps,
     mode
   );
+  persistStructuredStartHeader(messages, req.body && req.body.progress);
 
   const claudeBody = JSON.stringify({
     model: CLAUDE_MODEL,
@@ -2074,6 +2092,7 @@ app.post('/stt-claude-tts', async (req, res) => {
       req.body && req.body.steps,
       mode
     );
+    persistStructuredStartHeader(messages, req.body && req.body.progress);
 
     const claudeBodyObj = {
       model: CLAUDE_MODEL,
@@ -2654,6 +2673,7 @@ app.post('/claude', (req, res) => {
     req.body && req.body.steps,
     mode
   );
+  persistStructuredStartHeader(messages, req.body && req.body.progress);
 
   const claudeBody =
     JSON.stringify({
